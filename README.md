@@ -13,12 +13,24 @@ It also supports user-created sampling masks, in case you'd like to specify regi
 <img src="imgs/img3.gif">
 
 
-## Python
-you would need the following python 3 libraries:
+## Run the notebooks
 
-* opencv 3.4.1
-* numpy 1.16.2
-* matplotlib 3.0.3
-* and Jupyter Notebook
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then run `uv sync --locked` from the project root. uv uses Python 3.13 by default and installs the locked dependencies in `.venv`.
 
-To start, open the GeneticDrawing.ipynb and run the example code
+### marimo
+
+The marimo notebook uses `genetic_drawing_v2.py`. Add brush images to `brushes/watercolor/` before starting a drawing. V2 loads them once per drawing as grayscale masks. White applies the stroke's full paint shade, black leaves the canvas unchanged, and gray blends the two.
+
+```sh
+uv run marimo run GeneticDrawing.py
+```
+
+Click **Start drawing** to run the first pass (100 stages of 20 generations) and the masked detail pass (40 stages of 30 generations). The live preview shows progress through each pass. The generation counter restarts at each stage and can skip numbers when drawing is fast. Save all 141 frames, including the blank canvas, or just `out/final.png`.
+
+### Jupyter
+
+```sh
+uv run jupyter notebook GeneticDrawing.ipynb
+```
+
+Run the notebook cells in order. The last cell saves the generated images to `out/`.

@@ -19,7 +19,7 @@ class GeneticDrawing:
         #start with an empty black img
         self.imgBuffer = [np.zeros((self.img_grey.shape[0], self.img_grey.shape[1]), np.uint8)]
         
-    def generate(self, stages=10, generations=100, brushstrokesCount=10, show_progress_imgs=True):
+    def generate(self, stages=10, generations=100, brushstrokesCount=10, show_progress_imgs=True, on_progress=None):
         for s in range(stages):
             #initialize new DNA
             if self.sampling_mask is not None:
@@ -35,6 +35,9 @@ class GeneticDrawing:
             #evolve DNA
             for g in range(generations):
                 self.myDNA.evolveDNASeq(self.img_grey, self.seed + time.time() + g)
+                if on_progress is not None:
+                    on_progress(s + 1, g + 1, self.myDNA.get_cached_image())
+                    continue
                 clear_output(wait=True)
                 print("Stage ", s+1, ". Generation ", g+1, "/", generations)
                 if show_progress_imgs is True:
@@ -139,8 +142,9 @@ class DNA:
         self.cached_error = None
         
     def preload_brushes(self, path, maxBrushNumber):
-        imgs = []
-        for i in range(maxBrushNumber):
+        # Brush IDs start at 1. Keep index 0 unused.
+        imgs = [None]
+        for i in range(1, maxBrushNumber):
             imgs.append(cv2.imread(path + str(i) +'.jpg'))
         return imgs
     
@@ -180,7 +184,7 @@ class DNA:
             #append data
             self.DNASeq.append([color, posY, posX, size, rotation, brushNumber])
         #calculate cache error and image
-        self.cached_error, self_cached_image = self.calcTotalError(target_image)
+        self.cached_error, self.cached_image = self.calcTotalError(target_image)
         
     def get_cached_image(self):
         return self.cached_image
