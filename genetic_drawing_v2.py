@@ -5,14 +5,20 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from attention import Attention, AttentionSettings
+
 DEFAULT_BRUSH_PATH = Path(__file__).parent / "brushes" / "watercolor"
 
 
-def load_grayscale(path):
+def load_color(path):
     image = cv2.imread(str(path), cv2.IMREAD_COLOR)
     if image is None:
         raise ValueError(f"Could not read image at {path}")
-    return cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    return image
+
+
+def load_grayscale(path):
+    return cv2.cvtColor(load_color(path), cv2.COLOR_BGR2GRAY)
 
 
 @dataclass(frozen=True)
@@ -73,9 +79,12 @@ class Renderer:
 class DNA:
     """A stage's brushstrokes and the rules for mutating them."""
 
-    def __init__(self, rng, gradients, mask, sizes, brush_count, stroke_count):
+    def __init__(self, rng, gradients, mask, sizes, brush_count, stroke_count,
+                 importance=None, focus=1.0):
         self.rng = rng
         self.magnitude, self.angle = gradients
+        self.importance = importance
+        self.focus = focus
         self.sizes = sizes
         self.brush_count = brush_count
         # Reuse the same sampling distribution for every mutation in this stage.
@@ -95,15 +104,23 @@ class DNA:
         index = int(self.weights.searchsorted(self.rng.random(), side="right"))
         return index % width, index // width
 
+    def size(self, x, y):
+        size = self.rng.uniform(*self.sizes)
+        if self.importance is None:
+            return size
+        return size * (1 + self.focus * (0.2 - 0.8 * float(self.importance[y, x])))
+
     def rotation(self, x, y):
         # Follow strong edges and allow more variation in flat regions.
         deviation = self.rng.randrange(-180, 180) * (1 - self.magnitude[y, x])
+        if self.importance is not None:
+            deviation *= 1 - 0.85 * self.focus * self.importance[y, x]
         return float(self.angle[y, x] + 90 + deviation)
 
     def random_stroke(self):
         x, y = self.position()
         return BrushStroke(self.rng.randrange(self.brush_count), x, y,
-                           self.rng.uniform(*self.sizes), self.rotation(x, y),
+                           self.size(x, y), self.rotation(x, y),
                            self.rng.randrange(256))
 
     def mutate(self, stroke):
@@ -112,13 +129,22 @@ class DNA:
         if 0 in fields:
             changes["color"] = self.rng.randrange(256)
         if 1 in fields or 2 in fields:
-            changes["x"], changes["y"] = self.position()
-        if 3 in fields:
-            changes["size"] = self.rng.uniform(*self.sizes)
-        if 4 in fields:
-            changes["rotation"] = self.rotation(
-                changes.get("x", stroke.x), changes.get("y", stroke.y)
-            )
+            if self.importance is not None and (
+                self.rng.random() < self.focus * self.importance[stroke.y, stroke.x]
+            ):
+                # Refine promising strokes with a small, bounded movement.
+                h, w = self.importance.shape
+                radius = max(1, round(min(h, w) * 0.015))
+                changes["x"] = min(w - 1, max(0, stroke.x + self.rng.randint(-radius, radius)))
+                changes["y"] = min(h - 1, max(0, stroke.y + self.rng.randint(-radius, radius)))
+            else:
+                changes["x"], changes["y"] = self.position()
+        moved = self.importance is not None and "x" in changes
+        x, y = changes.get("x", stroke.x), changes.get("y", stroke.y)
+        if 3 in fields or moved:
+            changes["size"] = self.size(x, y)
+        if 4 in fields or moved:
+            changes["rotation"] = self.rotation(x, y)
         if 5 in fields:
             changes["brush_id"] = self.rng.randrange(self.brush_count)
         return replace(stroke, **changes)
@@ -127,8 +153,12 @@ class DNA:
 class GeneticDrawingV2:
     """Evolve a grayscale drawing in stages, keeping one frame per stage."""
 
-    def __init__(self, img_path, seed=0, brush_path=DEFAULT_BRUSH_PATH):
-        self.target = load_grayscale(img_path)
+    def __init__(self, img_path, seed=0, brush_path=DEFAULT_BRUSH_PATH,
+                 attention: AttentionSettings | None = None):
+        source = load_color(img_path)
+        self.target = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY)
+        self.attention = Attention(source, self.target, attention) if attention and attention.focus else None
+        self.importance = None
         self.renderer = Renderer(brush_path)
         self.rng = random.Random(seed)
         self.frames = [np.zeros_like(self.target)]
@@ -144,11 +174,12 @@ class GeneticDrawingV2:
         self.gradients = (strength ** 0.3, angles)
 
     def set_sampling_mask(self, path):
-        """Pass None to resume automatic edge sampling."""
+        """Pass None to resume automatic sampling."""
         mask = load_grayscale(path) if path is not None else None
         if mask is not None and mask.shape != self.target.shape:
             raise ValueError("The sampling mask must match the target dimensions")
         self.sampling_mask = mask
+        self.importance = None
 
     def set_brush_range(self, ranges):
         """Set (end, start) scales for the smallest and largest brush."""
@@ -178,13 +209,14 @@ class GeneticDrawingV2:
 
     def _evolve_stage(self, dna, generations):
         canvas = self.frames[-1]
+        target = self.attention.target if dna.importance is not None else self.target
         best = self.renderer.render(canvas, dna.strokes)
-        error = cv2.norm(best, self.target, cv2.NORM_L1)
+        error = cv2.norm(best, target, cv2.NORM_L1)
         for _ in range(generations):
             for i, parent in enumerate(dna.strokes):
                 dna.strokes[i] = dna.mutate(parent)
                 candidate = self.renderer.render(canvas, dna.strokes)
-                score = cv2.norm(candidate, self.target, cv2.NORM_L1)
+                score = cv2.norm(candidate, target, cv2.NORM_L1)
                 if score < error:
                     best, error = candidate, score
                 else:
@@ -194,11 +226,24 @@ class GeneticDrawingV2:
     def generate(self, stages=10, generations=100, stroke_count=10, on_progress=None):
         if generations < 1:
             raise ValueError("Each stage needs at least one generation")
+        adaptive = self.attention is not None and self.sampling_mask is None
+        refining = len(self.frames) > 1
+        focus = self.attention.settings.focus if adaptive else 0
         for stage in range(stages):
+            if adaptive:
+                # Start with broad coverage. Subsequent passes retain full focus.
+                progress = stage / max(stages - 1, 1)
+                strength = focus * (1 if refining else 0.15 + 0.85 * progress)
+                self.importance = self.attention.refine(self.frames[-1])
+                mask = 1 - strength + strength * (0.025 + self.importance ** 2)
+            else:
+                mask = self._stage_mask(stage, stages)
             dna = DNA(
                 rng=self.rng,
                 gradients=self.gradients,
-                mask=self._stage_mask(stage, stages),
+                mask=mask,
+                importance=self.importance,
+                focus=focus,
                 sizes=self._brush_sizes(stage, stages),
                 brush_count=len(self.renderer.brushes),
                 stroke_count=stroke_count,
